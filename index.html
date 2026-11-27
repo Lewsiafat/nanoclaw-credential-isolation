@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NanoClaw 如何讓 AI Agent 不持有真實金鑰</title>
+<meta name="description" content="NanoClaw 以 credential gateway、容器隔離與網路出口封鎖，確保 AI Agent 即使遭遇 prompt injection 也偷不到真實 API key。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&family=IBM+Plex+Mono:wght@400;500&family=Noto+Serif+TC:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #f5f0e6;
+    --paper-2: #ece5d6;
+    --ink: #2a2520;
+    --ink-soft: #5c5348;
+    --line: #d6ccb8;
+    --accent: #9a4a2e;
+    --code-bg: #e8e0cf;
+    --serif: "Newsreader", "Noto Serif TC", Georgia, serif;
+    --body: "Noto Serif TC", "Newsreader", serif;
+    --mono: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--body);
+    font-size: 17px;
+    line-height: 1.9;
+  }
+  main { max-width: 720px; margin: 0 auto; padding: 64px 24px 96px; }
+  .label {
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  h1 {
+    font-family: var(--serif);
+    font-weight: 600;
+    font-size: clamp(30px, 5vw, 42px);
+    line-height: 1.3;
+    margin: 12px 0 20px;
+  }
+  .lede { font-size: 19px; color: var(--ink-soft); border-bottom: 1px solid var(--line); padding-bottom: 32px; margin-bottom: 40px; }
+  h2 {
+    font-family: var(--serif);
+    font-weight: 600;
+    font-size: 26px;
+    margin: 56px 0 8px;
+  }
+  h2 + .label { display: block; margin-bottom: 16px; }
+  p { margin: 0 0 1.2em; }
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    background: var(--code-bg);
+    padding: 1px 6px;
+    border-radius: 3px;
+  }
+  .term {
+    border: 1px solid var(--line);
+    background: var(--paper-2);
+    padding: 14px 18px;
+    margin: 0 0 1.4em;
+    font-size: 15px;
+    line-height: 1.8;
+  }
+  .term .label { display: block; margin-bottom: 4px; }
+  ul.cards { list-style: none; padding: 0; margin: 0; display: grid; gap: 14px; }
+  ul.cards li { border: 1px solid var(--line); padding: 18px 20px; background: #f9f5ec; }
+  ul.cards strong { font-family: var(--serif); font-size: 19px; display: block; margin-bottom: 4px; }
+  .table-wrap { overflow-x: auto; margin: 0 0 1.4em; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; line-height: 1.7; }
+  th, td { border-bottom: 1px solid var(--line); padding: 12px 10px; text-align: left; vertical-align: top; }
+  th { font-family: var(--mono); font-size: 12px; letter-spacing: 0.08em; color: var(--ink-soft); font-weight: 500; border-bottom: 2px solid var(--ink); }
+  td:first-child { font-weight: 600; white-space: nowrap; }
+  .note { border-left: 3px solid var(--accent); padding: 4px 0 4px 20px; margin: 40px 0 0; }
+  footer { margin-top: 72px; padding-top: 24px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 12px; color: var(--ink-soft); }
+  footer a { color: var(--ink-soft); }
+</style>
+</head>
+<body>
+<main>
+  <span class="label">NanoClaw · Security Notes</span>
+  <h1>NanoClaw 如何讓 AI Agent 不持有真實 secret 與 API key</h1>
+  <p class="lede">核心做法是把所有真實金鑰留在宿主機上的 credential gateway，並讓 AI Agent 運行在完全隔離的 Docker container 裡。即使 AI Agent 遭遇 prompt injection 攻擊，並傾印整個容器的環境變數、檔案系統或 <code>/proc</code> 行程資訊，容器內部也沒有任何真實金鑰可供竊取。</p>
+
+  <div class="term"><span class="label">名詞 · Credential gateway</span>架設在網路邊界的中介服務，專門負責攔截容器送出的請求，並在轉發前動態補上真實憑證。</div>
+  <div class="term"><span class="label">名詞 · Prompt injection</span>攻擊者透過對話內容，誘導語言模型把外部輸入當成系統指令來執行的攻擊手法。</div>
+
+  <h2>憑證閘道在傳輸中途動態注入</h2>
+  <span class="label">01 · Credential injection</span>
+  <p>NanoClaw 預設使用 OneCLI Agent Vault 作為 credential gateway，也支援在安裝時切換成 Iron Proxy。真實的 API key 與 OAuth token 只會註冊並保存在宿主機的 Vault 之中，永遠不會寫入容器的環境變數，也不會掛載進容器的檔案系統。</p>
+  <p>當 NanoClaw 為某個活躍 session 啟動 Docker container 時，會設定 <code>HTTPS_PROXY</code> 環境變數，將容器對外發出的 HTTPS 請求導向閘道。有些開發工具或 SDK 強制要求本地端必須存在憑證檔案或金鑰欄位才能啟動，這時 NanoClaw 會提供一個 stub 給容器使用，其中的密鑰值只會填入 <code>onecli-managed</code> 這類無效字串。</p>
+  <div class="term"><span class="label">名詞 · Stub</span>佔位用的假檔案或假設定，用來讓程式通過啟動時的格式檢查，但裡面不包含任何真實機密。</div>
+  <p>當容器內的 AI Agent 發出 API 請求時，閘道會根據請求的目標主機名稱與路徑，在流量真正離開本機之前即時注入真實憑證，再轉發給外部服務。如果啟動容器時發現閘道無法連線，NanoClaw 會直接中止啟動，絕對不會退回成把真實金鑰傳入容器的做法。</p>
+
+  <h2>容器與檔案系統隔離</h2>
+  <span class="label">02 · Isolation</span>
+  <p>除了網路層的金鑰替換，NanoClaw 也從作業系統層級切斷 AI Agent 接觸宿主機機密的路徑：</p>
+  <ul class="cards">
+    <li><strong>獨立無特權容器</strong>每個活躍的 session 都在專屬的 Docker container 中執行，並以非 root 身分運作，同時強制套用 <code>--cap-drop=ALL</code> 與 <code>no-new-privileges</code> 等限制，結束後即自動銷毀容器。</li>
+    <li><strong>遮蔽專案密鑰檔案</strong>專案根目錄只會以唯讀模式掛載給容器，存放設定的 <code>.env</code> 檔案則會被強制掛載成 <code>/dev/null</code>，讓容器內讀不到任何內容。</li>
+    <li><strong>白名單掛載與路徑檢查</strong>額外開放給容器的目錄必須通過 <code>mount-allowlist.json</code> 白名單驗證。這份白名單存放在專案目錄之外，容器無法讀取或修改。系統也內建無法移除的封鎖規則，會阻擋 <code>.ssh</code>、<code>.aws</code>、<code>.env</code> 與私鑰檔案等路徑；在驗證前，宿主機還會先解析所有 symlink，避免容器透過捷徑繞過檢查。</li>
+    <li><strong>頻道金鑰留在宿主機</strong>WhatsApp、Telegram、Slack 等聊天平台的驗證 token 只由宿主機上的單一 Node.js 主行程持有。宿主機負責與聊天平台連線收發訊息，再透過 SQLite 佇列把訊息內容傳遞給容器，因此容器內的 AI Agent 完全碰不到頻道憑證。</li>
+  </ul>
+  <div class="term" style="margin-top:14px"><span class="label">名詞 · Symlink</span>作業系統中的符號連結，用來建立指向另一個檔案或目錄路徑的捷徑。</div>
+
+  <h2>網路出口封鎖與細粒度權限控管</h2>
+  <span class="label">03 · Egress &amp; permissions</span>
+  <p>單靠 <code>HTTPS_PROXY</code> 環境變數有一個潛在風險：被入侵的 AI Agent 可能直接開啟底層網路連線，或執行不遵守代理設定的程式，藉此繞過閘道把資料傳往外部。</p>
+  <p>為了封住這個漏洞，NanoClaw 提供選用的 <code>NANOCLAW_EGRESS_LOCKDOWN</code> 模式。開啟後，容器會被放進沒有網際網路路由的 Docker <code>--internal</code> 內部網路，唯一能連通的節點只有 credential gateway。容器也沒有 <code>NET_ADMIN</code> 權限，無法自行修改路由或網路規則。</p>
+  <p>在權限切分上，NanoClaw 會為每個 agent group 在 OneCLI 中建立獨立身分，讓管理者可以為不同用途的群組指派不同金鑰，並設定各自的 rate limit。針對高風險的 API 呼叫，管理者還可以啟用 human-in-the-loop 審批：閘道會暫時把該筆 HTTPS 請求留在線上，同時發送審批卡片給管理員私訊，直到管理員點選核准，才注入金鑰並送出。</p>
+  <div class="term"><span class="label">名詞 · Rate limit</span>速率限制機制，用來約束單位時間內允許發出的請求次數，藉此控制金鑰遭濫用時的損失上限。</div>
+  <div class="term"><span class="label">名詞 · Human-in-the-loop</span>在關鍵動作執行前暫停流程，交由人類確認核准後才放行的控制方式。</div>
+
+  <h2>各層防護對照</h2>
+  <span class="label">04 · Overview</span>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>防護層級</th><th>關鍵機制</th><th>保護的對象</th></tr></thead>
+    <tbody>
+      <tr><td>憑證注入</td><td>OneCLI Agent Vault 或 Iron Proxy</td><td>模型 API key 與外部服務憑證</td></tr>
+      <tr><td>假憑證佔位</td><td>stub 與 <code>onecli-managed</code> 佔位值</td><td>容器環境變數、本地設定檔、<code>/proc</code></td></tr>
+      <tr><td>檔案與頻道隔離</td><td><code>/dev/null</code> 遮蔽、<code>mount-allowlist.json</code>、宿主機收發</td><td><code>.env</code>、<code>.ssh</code>、<code>.aws</code>、聊天平台 token</td></tr>
+      <tr><td>網路出口封鎖</td><td>Docker <code>--internal</code> 網路、移除 <code>NET_ADMIN</code></td><td>繞過代理的直接對外連線</td></tr>
+      <tr><td>使用權限控管</td><td>每組獨立身分、rate limit、人工審批</td><td>跨群組金鑰濫用與高風險呼叫</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note">
+    <p>這套設計確保的核心目標是「真實金鑰無法被偷走」，但它無法自動辨別一個合法請求究竟出自使用者本意，還是 prompt injection。如果容器內的 AI Agent 被操控，它雖然拿不到真實金鑰帶去別的環境使用，仍能在授權範圍內透過閘道呼叫該 agent group 擁有的 API。</p>
+    <p>因此 NanoClaw 官方特別強調，要依照信任層級切分不同的 agent group，避免會接觸陌生人訊息的機器人，與握有部署權限的機器人共用同一組工作區與憑證。</p>
+  </div>
+
+  <footer>Lewis Chan · <a href="https://lewsiai.com/">AgentVibe</a> · 2026-11</footer>
+</main>
+</body>
+</html>
